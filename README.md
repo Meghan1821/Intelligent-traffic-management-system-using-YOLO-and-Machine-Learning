@@ -17,6 +17,9 @@ green time from what it sees. It started as a college team project.
 
 ## Run it
 
+**On Windows**, double-click `Start Traffic Control.bat`. The first run installs what the project needs, which can
+take several minutes. To do it by hand, or on another system:
+
 You need Python 3.9 or newer.
 
 ```
