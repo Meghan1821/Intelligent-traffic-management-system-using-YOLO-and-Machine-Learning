@@ -5,6 +5,8 @@ Recorded videos:        python traffic_simulation_GUI.py --sources a.mp4 b.mp4 c
 Webcams or phones:      python traffic_simulation_GUI.py --sources 0 1 http://192.168.1.3:4747/video
 """
 import argparse
+import ctypes
+import sys
 import time
 
 import customtkinter as ctk
@@ -331,11 +333,27 @@ def parse_args(argv=None):
     return args
 
 
+def screen_size(root):
+    """Real size of the main screen in pixels.
+
+    On Windows, Tkinter reads the size before the program is set up for display scaling,
+    so at 125% it reports 1536x864 for a 1920x1080 screen. Windows itself gives the real size.
+    """
+    if sys.platform == "win32":
+        metrics = ctypes.windll.user32.GetSystemMetrics
+        return metrics(0), metrics(1)
+    return root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def scale_to_fit(width, height, dpi):
+    """Scale that makes the window fit, leaving room for the title bar and the taskbar."""
+    return min(1.0, width / (WINDOW_WIDTH * dpi), (height - 80 * dpi) / (WINDOW_HEIGHT * dpi))
+
+
 def fit_to_screen(root):
     """Shrink everything when the window is larger than the screen. Returns the scale."""
     dpi = ctk.ScalingTracker.get_window_dpi_scaling(root)
-    fit = min(1.0, root.winfo_screenwidth() / (WINDOW_WIDTH * dpi),
-              (root.winfo_screenheight() - 80 * dpi) / (WINDOW_HEIGHT * dpi))
+    fit = scale_to_fit(*screen_size(root), dpi)
     ctk.set_widget_scaling(fit)
     ctk.set_window_scaling(fit)
     root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+0+0")
