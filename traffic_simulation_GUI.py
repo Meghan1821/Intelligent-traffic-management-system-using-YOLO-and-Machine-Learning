@@ -1,215 +1,219 @@
-import cv2
-import tkinter as tk
-from tkinter import messagebox
-from PIL import Image, ImageTk
-import threading
+"""AI traffic control panel.
+
+Demo without cameras:   python traffic_simulation_GUI.py
+Recorded videos:        python traffic_simulation_GUI.py --sources a.mp4 b.mp4 c.mp4 d.mp4
+Webcams or phones:      python traffic_simulation_GUI.py --sources 0 1 http://192.168.1.3:4747/video
+"""
+import argparse
 import time
-import torch
-import firebase_admin
-from firebase_admin import credentials, db
+import tkinter as tk
 
-# --- Firebase Initialization ---
-# Replace with the path to your service account key file
-try:
-    cred = credentials.Certificate("C:/Users/91780/OneDrive/Desktop/AI_TRAFFIC_MANAGEMENT (CLOUD)/AI_TRAFFIC_MANAGEMENT/trafficmanagementsystem-13501-firebase-adminsdk-fbsvc-ea0365b9d3.json")
-    # Replace with your database URL, found in the Firebase console
-    firebase_admin.initialize_app(cred, {
-        'databaseURL': 'https://trafficmanagementsystem-13501-default-rtdb.firebaseio.com/'
-    })
-    firebase_initialized = True
-    print("Firebase initialized successfully!")
-except Exception as e:
-    firebase_initialized = False
-    print(f"Error initializing Firebase: {e}")
+import cv2
+from PIL import Image, ImageTk
 
-DEFAULT_GREEN = 30
-MAX_EXTENSION = 50
-DEFAULT_RED = 30
+from traffic_ai.controller import Phase, SignalController
+from traffic_ai.feeds import SimulatedFeed, VideoFeed
+from traffic_ai.logs import CsvLog, FirebaseLog
 
-class TrafficAIApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("AI Traffic Control Panel")
-        self.root.configure(bg="#1c1c2c")
+BACKGROUND, CARD, TEXT, MUTED = "#0b0f1f", "#151A30", "#F2F5FF", "#9AA3C0"
+LIGHTS = {"green": "#22C55E", "yellow": "#FACC15", "red": "#EF4444"}
+REFRESH_MS = 50
+DEMO_ARRIVALS = [14, 7, 4, 2]  # vehicles per minute on each road
 
-        # --- Firebase Database Reference ---
-        if firebase_initialized:
-            self.db_ref = db.reference('traffic_data')
-        
-        self.model = torch.hub.load('ultralytics/yolov5', 'yolov5s', trust_repo=True)
-        self.capture = None
-        self.running = False
-        self.manual_override = False
-        self.current_timer = None
-        self.timer_remaining = 0
-        self.latest_vehicle_count = 0
 
-        self.title_label = tk.Label(root, text="AI Traffic Management System", font=("Arial", 24, "bold"), bg="#1c1c2c", fg="white")
-        self.title_label.pack(pady=20)
+class TrafficApp:
+    """Everything here runs on the main thread, as Tkinter requires.
 
-        self.status_label = tk.Label(root, text="❌ Camera Not Accessible", font=("Arial", 16), fg="red", bg="#1c1c2c")
-        self.status_label.pack()
+    Cameras and the AI model work on their own threads inside the feed, and
+    this class only asks the feed for its newest results.
+    """
 
-        self.vehicle_count_label = tk.Label(root, text="Vehicle Count: 0", font=("Arial", 14, "bold"), fg="white", bg="#1c1c2c")
-        self.vehicle_count_label.pack(pady=5)
+    def __init__(self, root, roads, make_feed, csv_log=None, cloud=None, speed=1.0):
+        self.root, self.roads, self.make_feed = root, roads, make_feed
+        self.csv_log, self.cloud, self.speed = csv_log, cloud, speed
+        self.feed = None
+        self.controller = None
+        self.last_tick = 0.0
+        self.next_cloud_update = 0.0
+        self.views = {}
 
-        self.signal_status_label = tk.Label(root, text="Signal: --", font=("Arial", 16), fg="lightyellow", bg="#1c1c2c")
-        self.signal_status_label.pack(pady=5)
+        root.title("AI Traffic Control")
+        root.configure(bg=BACKGROUND)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._build()
 
-        self.timer_label = tk.Label(root, text="Timer: --", font=("Arial", 16), fg="lightgreen", bg="#1c1c2c")
-        self.timer_label.pack(pady=5)
+    def _label(self, parent, text="", size=11, color=TEXT, weight="normal", **options):
+        return tk.Label(parent, text=text, fg=color, bg=parent["bg"],
+                        font=("Segoe UI", size, weight), **options)
 
-        self.video_label = tk.Label(root, bg="#1c1c2c")
-        self.video_label.pack(pady=10)
+    def _build(self):
+        self._label(self.root, "AI Traffic Control", 20, weight="bold").pack(pady=(10, 0))
+        self.status = self._label(self.root, "Press Start", color=MUTED)
+        self.status.pack(pady=(0, 6))
 
-        self.button_frame = tk.Frame(root, bg="#1c1c2c")
-        self.button_frame.pack(pady=20)
+        controls = tk.Frame(self.root, bg=BACKGROUND)
+        controls.pack(side=tk.BOTTOM, pady=10)
+        for text, command in [("Start", self.start), ("Stop", self.stop),
+                              ("Automatic", lambda: self.hold(None))]:
+            tk.Button(controls, text=text, command=command, width=12).pack(side=tk.LEFT, padx=6)
 
-        self.start_btn = tk.Button(self.button_frame, text="▶ Start AI Control", command=self.start_ai, bg="#4CAF50", fg="white", font=("Arial", 12, "bold"), padx=20, pady=10)
-        self.start_btn.grid(row=0, column=0, padx=10)
+        grid = tk.Frame(self.root, bg=BACKGROUND)
+        grid.pack(padx=10)
+        for i, road in enumerate(self.roads):
+            card = tk.Frame(grid, bg=CARD, highlightthickness=3, highlightbackground=CARD)
+            card.grid(row=i // 2, column=i % 2, padx=8, pady=6)
+            top = tk.Frame(card, bg=CARD)
+            top.pack(fill=tk.X, padx=8, pady=4)
+            self._label(top, road, 13, weight="bold").pack(side=tk.LEFT)
+            tk.Button(top, text="Hold green",
+                      command=lambda r=road: self.hold(r)).pack(side=tk.RIGHT)
+            video = tk.Label(card, bg="black")
+            video.pack()
+            bottom = tk.Frame(card, bg=CARD)
+            bottom.pack(fill=tk.X, padx=8, pady=4)
+            light = self._label(bottom, "RED", 13, LIGHTS["red"], "bold", width=8, anchor="w")
+            light.pack(side=tk.LEFT)
+            count = self._label(bottom, "Vehicles: -", width=18, anchor="w")
+            count.pack(side=tk.LEFT)
+            timer = self._label(bottom, "", color=MUTED)
+            timer.pack(side=tk.RIGHT)
+            self.views[road] = dict(card=card, video=video, light=light, count=count, timer=timer)
 
-        self.manual_green_btn = tk.Button(self.button_frame, text="🟢 Manual GREEN", command=self.set_manual_green, bg="#2196F3", fg="white", font=("Arial", 12, "bold"), padx=20, pady=10)
-        self.manual_green_btn.grid(row=0, column=1, padx=10)
-
-        self.manual_red_btn = tk.Button(self.button_frame, text="🔴 Manual RED", command=self.set_manual_red, bg="#f44336", fg="white", font=("Arial", 12, "bold"), padx=20, pady=10)
-        self.manual_red_btn.grid(row=0, column=2, padx=10)
-
-        self.stop_btn = tk.Button(self.button_frame, text="🛑 Stop All", command=self.stop_ai, bg="gray", fg="white", font=("Arial", 12, "bold"), padx=20, pady=10)
-        self.stop_btn.grid(row=0, column=3, padx=10)
-
-    def start_ai(self):
-        if not self.running:
-            self.capture = cv2.VideoCapture(0)
-            if not self.capture.isOpened():
-                self.status_label.config(text="❌ Camera Not Accessible", fg="red")
-                messagebox.showerror("Error", "Cannot access camera")
-                return
-            self.running = True
-            self.manual_override = False
-            self.status_label.config(text="🤖 AI Controlling Traffic", fg="lightgreen")
-            threading.Thread(target=self.process_video, daemon=True).start()
-            self.root.after(1000, self.green_phase)
-
-    def stop_ai(self):
-        self.running = False
-        if self.capture:
-            self.capture.release()
-        self.status_label.config(text="❌ Camera Not Accessible", fg="red")
-        self.video_label.config(image="")
-        self.vehicle_count_label.config(text="Vehicle Count: 0")
-        self.signal_status_label.config(text="Signal: --")
-        self.timer_label.config(text="Timer: --")
-        if self.current_timer:
-            self.root.after_cancel(self.current_timer)
-        
-        # --- Update Firebase on Stop ---
-        if firebase_initialized:
-            self.db_ref.update({'status': 'stopped'})
-
-    def set_manual_green(self):
-        self.manual_override = True
-        self.signal_status_label.config(text="🟢 GREEN (Manual)", fg="lightblue")
-        # --- Update Firebase on Manual Override ---
-        if firebase_initialized:
-            self.db_ref.update({'status': 'manual_green'})
-
-    def set_manual_red(self):
-        self.manual_override = True
-        self.signal_status_label.config(text="🔴 RED (Manual)", fg="orange")
-        # --- Update Firebase on Manual Override ---
-        if firebase_initialized:
-            self.db_ref.update({'status': 'manual_red'})
-
-    def process_video(self):
-        while self.running:
-            ret, frame = self.capture.read()
-            if not ret:
-                continue
-
-            frame = cv2.resize(frame, (640, 480))
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-            if not self.manual_override:
-                frame_rgb, count = self.detect_vehicles_yolo(frame_rgb)
-                self.vehicle_count_label.config(text=f"Vehicle Count: {count}")
-                self.latest_vehicle_count = count
-
-            img = Image.fromarray(frame_rgb)
-            imgtk = ImageTk.PhotoImage(image=img)
-            self.video_label.imgtk = imgtk
-            self.video_label.configure(image=imgtk)
-            time.sleep(0.03)
-
-    def green_phase(self):
-        if not self.running or self.manual_override:
+    def start(self):
+        if self.feed is not None:
             return
-        self.signal_status_label.config(text="🟢 GREEN Light", fg="lightgreen")
-        self.timer_remaining = DEFAULT_GREEN
-        self.update_timer(self.check_extend_green)
-        
-        # --- Update Firebase for Green Phase ---
-        if firebase_initialized:
-            self.db_ref.update({'signal_status': 'green'})
+        self.feed = self.make_feed()
+        self.feed.start()
+        self.controller = SignalController(self.roads)
+        self.last_tick = time.monotonic()
+        self._update()
 
-    def check_extend_green(self):
-        if not self.running or self.manual_override:
+    def stop(self):
+        if self.feed is None:
             return
-        vehicle_count = self.latest_vehicle_count
-        if vehicle_count > 7:
-            extension = min(vehicle_count * 2, MAX_EXTENSION)
-            self.timer_remaining = extension
-            self.update_timer(self.red_phase)
-        else:
-            self.red_phase()
+        feed, self.feed = self.feed, None  # ends the update loop
+        feed.stop()
+        self.status.config(text="Stopped")
+        for view in self.views.values():
+            view["light"].config(text="RED", fg=LIGHTS["red"])
+            view["card"].config(highlightbackground=CARD)
+            view["timer"].config(text="")
+        if self.cloud:
+            self.cloud.send({"status": "stopped"})
 
-    def red_phase(self):
-        if not self.running or self.manual_override:
+    def close(self):
+        self.stop()
+        self.root.destroy()
+
+    def hold(self, road):
+        if self.feed is not None:
+            self.controller.set_manual(road)
+
+    def _update(self):
+        if self.feed is None:
             return
-        self.signal_status_label.config(text="🔴 RED Light", fg="red")
-        self.timer_remaining = DEFAULT_RED
-        self.update_timer(self.green_phase)
-        
-        # --- Update Firebase for Red Phase ---
-        if firebase_initialized:
-            self.db_ref.update({'signal_status': 'red'})
+        now = time.monotonic()
+        dt = min(now - self.last_tick, 0.5) * self.speed
+        self.last_tick = now
 
-    def update_timer(self, callback):
-        if self.timer_remaining > 0 and self.running and not self.manual_override:
-            self.timer_label.config(text=f"Timer: {self.timer_remaining} sec")
-            self.timer_remaining -= 1
-            self.current_timer = self.root.after(1000, self.update_timer, callback)
-        else:
-            self.timer_label.config(text="Timer: --")
-            if callback and self.running and not self.manual_override:
-                callback()
-
-    def detect_vehicles_yolo(self, frame):
-        results = self.model(frame)
-        detections = results.pandas().xyxy[0]
-        vehicles = detections[
-            (detections['name'].isin(['car', 'motorbike', 'bus', 'truck'])) &
-            (detections['confidence'] > 0.3)
-        ]
-
-        # --- Send Vehicle Count to Firebase ---
-        count = len(vehicles)
-        if firebase_initialized:
-            self.db_ref.update({
-                'vehicle_count': count,
-                'timestamp': time.time()
+        self.feed.step(dt, self.controller.light)
+        counts = self.feed.counts()
+        if self.controller.tick(dt, counts) and self.csv_log:
+            self.csv_log.write(self.controller.active, self.controller.green_time, counts)
+        self._draw(counts)
+        if self.cloud and now >= self.next_cloud_update:
+            self.next_cloud_update = now + 1.0
+            self.cloud.send({
+                "status": "manual" if self.controller.manual_road else "automatic",
+                "timestamp": time.time(),
+                "roads": {road: {"vehicles": counts[road], "signal": self.controller.light(road)}
+                          for road in self.roads},
             })
+        self.root.after(REFRESH_MS, self._update)
 
-        for _, row in vehicles.iterrows():
-            x1, y1, x2, y2 = map(int, [row['xmin'], row['ymin'], row['xmax'], row['ymax']])
-            label = row['name']
-            confidence = row['confidence']
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(frame, f"{label} {confidence:.2f}", (x1, y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+    def _draw(self, counts):
+        controller = self.controller
+        mode = f"{controller.manual_road} held green" if controller.manual_road else "Automatic"
+        self.status.config(text=f"{mode}  |  {self.feed.status}")
+        for road, view in self.views.items():
+            light = controller.light(road)
+            view["light"].config(text=light.upper(), fg=LIGHTS[light])
+            view["card"].config(highlightbackground=CARD if light == "red" else LIGHTS[light])
+            if counts[road] is None:
+                view["count"].config(text="NO CAMERA DATA", fg=LIGHTS["yellow"])
+            else:
+                view["count"].config(text=f"Vehicles: {counts[road]}", fg=TEXT)
+            if light == "red":
+                timer = f"Waiting {controller.waiting[road]:.0f}s"
+            elif controller.phase is Phase.GREEN and (
+                controller.manual_road == road or controller.remaining == 0
+            ):
+                timer = "Staying green"
+            else:
+                timer = f"{controller.remaining:.0f}s left"
+            view["timer"].config(text=timer)
 
-        return frame, count
+            picture = self.feed.picture(road)
+            if picture is None:
+                picture = self._no_signal()
+            image = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(picture, cv2.COLOR_BGR2RGB)))
+            view["video"].config(image=image)
+            view["video"].image = image  # keep a reference, or Tk drops the picture
 
-if __name__ == '__main__':
+    @staticmethod
+    def _no_signal():
+        import numpy as np
+
+        from traffic_ai.feeds import HEIGHT, WIDTH
+
+        picture = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+        cv2.putText(picture, "No video", (108, 108), cv2.FONT_HERSHEY_SIMPLEX, 1,
+                    (160, 160, 160), 2, cv2.LINE_AA)
+        return picture
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="AI traffic control panel")
+    parser.add_argument("--sources", nargs="+", metavar="SOURCE",
+                        help="2 to 4 video files, camera numbers or camera URLs, one per road; "
+                             "leave out for simulated traffic")
+    parser.add_argument("--weights", default="yolov8n.pt", help="YOLO weights file")
+    parser.add_argument("--confidence", type=float, default=0.25)
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="run simulated traffic faster, for example 4")
+    parser.add_argument("--log", metavar="FILE", help="write signal changes to a CSV file")
+    args = parser.parse_args(argv)
+    if args.sources and not 2 <= len(args.sources) <= 4:
+        parser.error("--sources needs 2 to 4 entries")
+    if args.sources and args.speed != 1.0:
+        parser.error("--speed only works with simulated traffic")
+    return args
+
+
+def main():
+    args = parse_args()
+    roads = [f"Road {i + 1}" for i in range(len(args.sources or DEMO_ARRIVALS))]
+
+    def make_feed():
+        if not args.sources:
+            return SimulatedFeed(dict(zip(roads, DEMO_ARRIVALS)), seed=int(time.time()))
+        from traffic_ai.detector import VehicleDetector
+        from traffic_ai.sources import VideoSource
+
+        sources = {road: VideoSource(source) for road, source in zip(roads, args.sources)}
+        return VideoFeed(sources, lambda: VehicleDetector(args.weights, args.confidence))
+
+    if args.sources:
+        try:
+            make_feed()  # report a wrong file name before the window opens
+        except FileNotFoundError as error:
+            raise SystemExit(str(error))
+
     root = tk.Tk()
-    app = TrafficAIApp(root)
+    TrafficApp(root, roads, make_feed, CsvLog(args.log) if args.log else None,
+               FirebaseLog.from_environment(), args.speed)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

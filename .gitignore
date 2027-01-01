@@ -1,0 +1,16 @@
+# Keys must never be committed
+*firebase-adminsdk*.json
+.env
+
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+
+# Large or generated files
+*.pt
+*.weights
+*.mp4
+*.avi
+*.csv
+*.zip
