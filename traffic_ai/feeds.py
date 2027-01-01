@@ -1,6 +1,6 @@
-"""Where the counts and pictures come from: real video or a simulated junction.
+"""Where the counts and pictures come from: real video, a simulated junction or both.
 
-Both feeds offer the same methods, so the
+All feeds offer the same methods, so the
 window does not need to know which one it is showing.
 """
 import threading
@@ -18,10 +18,16 @@ from .simulation import Junction, LightFn
 WIDTH, HEIGHT = 352, 198
 
 
+def write_label(image: np.ndarray, text: str) -> None:
+    (width, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+    cv2.rectangle(image, (0, 0), (width + 12, 20), (31, 15, 11), -1)
+    cv2.putText(image, text, (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1,
+                cv2.LINE_AA)
+
+
 class VideoFeed:
     """Counts vehicles in live or recorded video."""
 
-    simulated = False
     STALE_AFTER = 5.0  # seconds without a detection before a road counts as failed
 
     def __init__(self, sources: Dict[str, object], detector_factory):
@@ -112,13 +118,13 @@ class VideoFeed:
         canvas = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
         top, left = (HEIGHT - small.shape[0]) // 2, (WIDTH - small.shape[1]) // 2
         canvas[top : top + small.shape[0], left : left + small.shape[1]] = small
+        write_label(canvas, self.sources[road].label)
         return canvas
 
 
 class SimulatedFeed:
     """Random traffic for a demo without cameras or an AI model."""
 
-    simulated = True
     status = "Simulated traffic (no camera or AI model in use)"
     COLOURS = [(80, 160, 240), (200, 120, 60), (90, 200, 120), (200, 200, 200)]
 
@@ -155,6 +161,7 @@ class SimulatedFeed:
             y = 35 if i % 2 == 0 else 134
             colour = self.COLOURS[int(arrived * 10) % len(self.COLOURS)]
             self._draw_vehicle(image, x, y, colour, self.junction.is_ambulance(road, arrived))
+        write_label(image, "Simulated")
         return image
 
     @staticmethod
@@ -166,3 +173,42 @@ class SimulatedFeed:
         if ambulance:
             cv2.rectangle(image, (x + 3, y + 11), (x + 15, y + 15), (40, 40, 230), -1)
             cv2.rectangle(image, (x + 7, y + 7), (x + 11, y + 19), (40, 40, 230), -1)
+
+
+class MixedFeed:
+    """Some roads from cameras or videos, the others simulated."""
+
+    def __init__(self, video: VideoFeed, simulated: SimulatedFeed):
+        self._parts = [video, simulated]
+        self._by_road = {road: video for road in video.sources}
+        self._by_road.update((road, simulated) for road in simulated.junction.queues)
+        self._video, self._simulated = video, simulated
+
+    @property
+    def status(self) -> str:
+        simulated = ", ".join(self._simulated.junction.queues)
+        return f"{self._video.status}  |  Simulated: {simulated}"
+
+    def start(self) -> None:
+        for part in self._parts:
+            part.start()
+
+    def stop(self) -> None:
+        for part in self._parts:
+            part.stop()
+
+    def step(self, dt: float, light: LightFn) -> None:
+        self._simulated.step(dt, light)
+
+    def add_ambulance(self, road: str) -> None:
+        self._by_road[road].add_ambulance(road)
+
+    def ambulance_has_left(self, road: str) -> bool:
+        return self._by_road[road].ambulance_has_left(road)
+
+    def counts(self) -> Counts:
+        counts = {**self._video.counts(), **self._simulated.counts()}
+        return {road: counts[road] for road in sorted(counts)}
+
+    def picture(self, road: str) -> Optional[np.ndarray]:
+        return self._by_road[road].picture(road)

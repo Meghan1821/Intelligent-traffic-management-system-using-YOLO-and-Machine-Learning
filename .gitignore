@@ -16,3 +16,4 @@ venv/
 *.zip
 evaluation_data/
 *.part
+cameras.json

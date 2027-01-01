@@ -27,9 +27,13 @@ pip install -r requirements.txt
 python traffic_simulation_GUI.py
 ```
 
-This opens the demo with simulated traffic. Press **Start**. Add `--speed 4` to run it faster.
+Press **Start** to run the demo with simulated traffic. Add `--speed 4` to run it faster.
 
-With your own videos or cameras, give one source per road:
+To use real pictures, press **Cameras** and choose a webcam, a phone, a video file or simulated traffic for each road.
+One camera is enough: every picture is labelled as live, recorded or simulated. For a phone, install the DroidCam app on it, connect it to the same
+Wi-Fi as the computer and type the IP address that DroidCam shows. Cameras switch on only when you press Start.
+
+You can also name one source per road on the command line:
 
 ```
 python traffic_simulation_GUI.py --sources north.mp4 east.mp4 south.mp4 west.mp4
@@ -55,6 +59,7 @@ cameras or videos  ->   YOLO   ->  count per road  ->  controller  ->  window, C
 | `traffic_ai/simulation.py` | Random arrivals and queues, for the demo and the benchmark |
 | `traffic_ai/logs.py` | Optional CSV and Firebase records |
 | `traffic_ai/stats.py`, `traffic_ai/charts.py` | Numbers and charts for the dashboard |
+| `traffic_ai/settings.py`, `traffic_ai/camera_dialog.py` | Choosing a camera for each road |
 | `traffic_simulation_GUI.py` | The window |
 | `benchmark.py` | Compares signal methods |
 | `evaluate_counting.py` | Measures counting accuracy on labelled pictures |

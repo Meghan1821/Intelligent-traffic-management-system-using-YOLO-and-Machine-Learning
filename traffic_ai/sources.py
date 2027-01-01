@@ -1,5 +1,6 @@
 """Video input: webcam, phone camera URL or recorded video file."""
 import os
+import sys
 import threading
 import time
 from typing import Optional, Union
@@ -24,6 +25,7 @@ class VideoSource:
         self.is_file = isinstance(source, str) and "://" not in source
         if self.is_file and not os.path.isfile(source):
             raise FileNotFoundError(f"Video file not found: {source}")
+        self.label = "Recorded video" if self.is_file else "Live camera"
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._frame: Optional[np.ndarray] = None
@@ -46,11 +48,20 @@ class VideoSource:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            capture = cv2.VideoCapture(self.source)
+            capture = self._open()
             got_frames = self._read_until_failure(capture)
             capture.release()
             if not (self.is_file and got_frames):
                 self._stop.wait(self.RETRY_SECONDS)
+
+    def _open(self) -> cv2.VideoCapture:
+        if sys.platform == "win32" and isinstance(self.source, int):
+            # DirectShow opens webcams faster and also finds virtual ones such as DroidCam.
+            capture = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+            if capture.isOpened():
+                return capture
+            capture.release()
+        return cv2.VideoCapture(self.source)
 
     def _read_until_failure(self, capture: cv2.VideoCapture) -> bool:
         fps = capture.get(cv2.CAP_PROP_FPS) if self.is_file else 0

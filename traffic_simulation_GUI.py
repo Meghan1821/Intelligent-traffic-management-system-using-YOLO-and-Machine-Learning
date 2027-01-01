@@ -1,6 +1,6 @@
 """AI traffic control panel.
 
-Demo without cameras:   python traffic_simulation_GUI.py
+Open the panel:         python traffic_simulation_GUI.py
 Recorded videos:        python traffic_simulation_GUI.py --sources a.mp4 b.mp4 c.mp4 d.mp4
 Webcams or phones:      python traffic_simulation_GUI.py --sources 0 1 http://192.168.1.3:4747/video
 """
@@ -14,11 +14,14 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from traffic_ai import settings
+from traffic_ai.camera_dialog import CameraDialog
 from traffic_ai.charts import INK, MUTED, ROAD_COLOURS, SURFACE, LineChart, WaitChart
 from traffic_ai.controller import Phase, SignalController
-from traffic_ai.detector import INDIAN_MODEL
-from traffic_ai.feeds import HEIGHT, WIDTH, SimulatedFeed, VideoFeed
+from traffic_ai.detector import INDIAN_MODEL, VehicleDetector
+from traffic_ai.feeds import HEIGHT, WIDTH, MixedFeed, SimulatedFeed, VideoFeed
 from traffic_ai.logs import CsvLog, FirebaseLog
+from traffic_ai.sources import VideoSource
 from traffic_ai.stats import SessionStats
 
 BACKGROUND, BUTTON, BUTTON_HOVER = "#0B0F1F", "#26304D", "#334066"
@@ -26,6 +29,7 @@ LIGHTS = {"red": "#EF4444", "yellow": "#FACC15", "green": "#22C55E"}
 LIGHT_OFF = "#2A3350"
 REFRESH_MS, CHART_SECONDS = 50, 0.5
 WINDOW_WIDTH, WINDOW_HEIGHT = 1190, 690
+CAMERA_SETTINGS = "cameras.json"
 DEMO_ARRIVALS = [10, 6, 4, 2]  # vehicles per minute on each road
 
 
@@ -106,9 +110,11 @@ class TrafficApp:
     this class only asks the feed for its newest results.
     """
 
-    def __init__(self, root, roads, make_feed, csv_log=None, cloud=None, speed=1.0, scale=1.0):
+    def __init__(self, root, roads, make_feed, csv_log=None, cloud=None, speed=1.0, scale=1.0,
+                 cameras=None):
         self.root, self.roads, self.make_feed = root, roads, make_feed
         self.csv_log, self.cloud, self.speed = csv_log, cloud, speed
+        self.cameras = cameras  # choices of the Cameras window, None when set by --sources
         self.feed = None
         self.controller = None
         self.stats = None
@@ -133,10 +139,17 @@ class TrafficApp:
         self.start_button = ctk.CTkButton(header, text="Start", width=110, height=34,
                                           command=self.toggle)
         self.start_button.pack(side="right")
+        self.camera_button = ctk.CTkButton(header, text="Cameras", width=100, height=34,
+                                           fg_color=BUTTON, hover_color=BUTTON_HOVER,
+                                           command=self.choose_cameras)
+        if self.cameras is not None:
+            self.camera_button.pack(side="right", padx=10)
         self.automatic = ctk.CTkButton(header, text="Back to automatic", width=140, height=34,
                                        fg_color=BUTTON, hover_color=BUTTON_HOVER,
                                        state="disabled", command=lambda: self.hold(None))
-        self.automatic.pack(side="right", padx=10)
+        self.automatic.pack(side="right", padx=(0 if self.cameras is not None else 10))
+
+        self._show_ready()
 
         body = ctk.CTkFrame(self.root, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -183,6 +196,23 @@ class TrafficApp:
                                                                     pady=(8, 2))
         return panel
 
+    def choose_cameras(self):
+        CameraDialog(self.root, self.cameras, self._cameras_chosen)
+
+    def _cameras_chosen(self, choices):
+        """Nothing is switched on here. Cameras open when the user presses Start."""
+        self.cameras = choices
+        settings.save(CAMERA_SETTINGS, choices)
+        self._show_ready()
+
+    def _show_ready(self):
+        if not self.cameras:
+            return change(self.status, text="Press Start")
+        used = [f"{road}: {c['kind'].lower()}" for road, c in self.cameras.items()
+                if c["kind"] != settings.SIMULATED]
+        text = ", ".join(used) if used else "simulated traffic on all roads"
+        change(self.status, text=f"Press Start  |  {text}")
+
     def toggle(self):
         if self.feed is None:
             self.start()
@@ -192,8 +222,13 @@ class TrafficApp:
     def start(self):
         if self.feed is not None:
             return
-        self.feed = self.make_feed()
+        try:
+            self.feed = self.make_feed(self.cameras)
+        except (ValueError, FileNotFoundError) as error:  # for example a moved video file
+            change(self.status, text=f"Cannot start. {error}")
+            return
         self.feed.start()
+        self.camera_button.configure(state="disabled")
         self.controller = SignalController(self.roads)
         self.stats = SessionStats(self.roads)
         self.last_tick = time.monotonic()
@@ -206,6 +241,7 @@ class TrafficApp:
         feed, self.feed = self.feed, None  # ends the update loop
         feed.stop()
         self.start_button.configure(text="Start")
+        self.camera_button.configure(state="normal")
         change(self.automatic, state="disabled")
         change(self.status, text="Stopped. The charts show the last session.")
         for card in self.cards.values():
@@ -234,7 +270,9 @@ class TrafficApp:
         if self.feed is None:
             return
         now = time.monotonic()
-        dt = min(now - self.last_tick, 0.5) * self.speed
+        dt = min(now - self.last_tick, 0.5)
+        if isinstance(self.feed, SimulatedFeed):  # real traffic cannot be sped up
+            dt *= self.speed
         self.last_tick = now
 
         self.feed.step(dt, self.controller.light)
@@ -318,7 +356,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="AI traffic control panel")
     parser.add_argument("--sources", nargs="+", metavar="SOURCE",
                         help="2 to 4 video files, camera numbers or camera URLs, one per road; "
-                             "leave out for simulated traffic")
+                             "leave out to choose them in the window")
     parser.add_argument("--weights", default=INDIAN_MODEL,
                         help="YOLO weights file, for example yolov8n.pt (default: %(default)s)")
     parser.add_argument("--confidence", type=float, default=0.20)
@@ -360,30 +398,41 @@ def fit_to_screen(root):
     return fit * dpi
 
 
+def build_feed(sources, weights, confidence):
+    """Make the feed for {road: video source, or None for simulated traffic}."""
+    video = {road: source for road, source in sources.items() if source is not None}
+    arrivals = {road: rate for (road, source), rate in zip(sources.items(), DEMO_ARRIVALS)
+                if source is None}
+    simulated = SimulatedFeed(arrivals, seed=int(time.time())) if arrivals else None
+    if not video:
+        return simulated
+    readers = {road: VideoSource(source) for road, source in video.items()}
+    live = VideoFeed(readers, lambda: VehicleDetector(weights, confidence))
+    return MixedFeed(live, simulated) if simulated else live
+
+
 def main():
     args = parse_args()
     roads = [f"Road {i + 1}" for i in range(len(args.sources or DEMO_ARRIVALS))]
-
-    def make_feed():
-        if not args.sources:
-            return SimulatedFeed(dict(zip(roads, DEMO_ARRIVALS)), seed=int(time.time()))
-        from traffic_ai.detector import VehicleDetector
-        from traffic_ai.sources import VideoSource
-
-        sources = {road: VideoSource(source) for road, source in zip(roads, args.sources)}
-        return VideoFeed(sources, lambda: VehicleDetector(args.weights, args.confidence))
-
+    cameras = None
     if args.sources:
+        sources = dict(zip(roads, args.sources))
         try:
-            make_feed()  # report a wrong file name before the window opens
+            build_feed(sources, args.weights, args.confidence)  # report a wrong file name now
         except FileNotFoundError as error:
             raise SystemExit(str(error))
+    else:
+        cameras = settings.load(CAMERA_SETTINGS, roads)
+
+    def make_feed(choices):
+        chosen = sources if choices is None else settings.to_sources(choices)
+        return build_feed(chosen, args.weights, args.confidence)
 
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
     scale = fit_to_screen(root)
     TrafficApp(root, roads, make_feed, CsvLog(args.log) if args.log else None,
-               FirebaseLog.from_environment(), args.speed, scale)
+               FirebaseLog.from_environment(), args.speed, scale, cameras)
     root.mainloop()
 
 

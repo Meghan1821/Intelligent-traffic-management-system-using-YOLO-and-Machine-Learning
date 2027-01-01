@@ -31,6 +31,8 @@ def video(tmp_path):
 
 
 class FakeSource:
+    label = "Live camera"
+
     def __init__(self, frame):
         self.frame = frame
 
