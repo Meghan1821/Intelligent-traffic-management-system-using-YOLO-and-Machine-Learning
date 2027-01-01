@@ -13,14 +13,14 @@ Choice = Dict[str, str]  # {"kind": ..., "value": ...}
 
 def phone_address(text: str) -> str:
     """Turn what DroidCam shows on the phone, such as 192.168.1.3, into a video address."""
-    text = text.strip()
-    if "://" in text:
-        return text
-    match = re.fullmatch(r"([\w.-]+?)(?::(\d+))?(/.*)?", text)
+    match = re.fullmatch(r"(?:(https?)://)?([\w.-]+?)(?::(\d+))?(/.*)?",
+                         re.sub(r"\s*:\s*", ":", text.strip()), re.IGNORECASE)
     if not match:
-        raise ValueError(f"This does not look like a phone address: {text}")
-    host, port, path = match.groups()
-    return f"http://{host}:{port or DROIDCAM_PORT}{path or '/video'}"
+        raise ValueError(f"this does not look like a phone address: {text}")
+    scheme, host, port, path = match.groups()
+    if path in (None, "/"):
+        path = "/video"
+    return f"{(scheme or 'http').lower()}://{host}:{port or DROIDCAM_PORT}{path}"
 
 
 def to_source(choice: Choice) -> Union[int, str, None]:

@@ -31,7 +31,7 @@ Press **Start** to run the demo with simulated traffic. Add `--speed 4` to run i
 
 To use real pictures, press **Cameras** and choose a webcam, a phone, a video file or simulated traffic for each road.
 One camera is enough: every picture is labelled as live, recorded or simulated. For a phone, install the DroidCam app on it, connect it to the same
-Wi-Fi as the computer and type the IP address that DroidCam shows. Cameras switch on only when you press Start.
+Wi-Fi as the computer and type the IP address that DroidCam shows. **Test** checks the connection. Cameras switch on only when you press Start.
 
 You can also name one source per road on the command line:
 

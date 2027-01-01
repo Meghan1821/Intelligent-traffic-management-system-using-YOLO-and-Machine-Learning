@@ -1,20 +1,22 @@
 """The window for choosing a camera, phone or video for each road."""
 import glob
 import os
+import threading
 from tkinter import filedialog
 
 import customtkinter as ctk
 
 from . import settings
 from .charts import INK, MUTED, SURFACE
+from .sources import check_connection
 
 HINTS = {
     settings.SIMULATED: "",
-    settings.CAMERA: "Camera 0 is usually the built-in webcam, 1 the next one.",
-    settings.PHONE: "Type the IP address that DroidCam shows on the phone, like 192.168.1.3.",
+    settings.CAMERA: "Camera 0 is usually the built-in webcam. Press Test to check it, or Save.",
+    settings.PHONE: "Type the IP address that DroidCam shows, like 192.168.1.3. Then press Test.",
     settings.VIDEO: "Press Browse to choose a video file.",
 }
-WARNING = "#FACC15"
+WARNING, GOOD = "#FACC15", "#22C55E"
 
 
 class CameraDialog(ctk.CTkToplevel):
@@ -45,17 +47,17 @@ class CameraDialog(ctk.CTkToplevel):
             menu.grid(row=i, column=1, padx=6)
             entry = ctk.CTkEntry(table, width=250)
             entry.grid(row=i, column=2, padx=6)
-            browse = ctk.CTkButton(table, text="Browse", width=70,
-                                   command=lambda r=road: self._browse(r))
-            browse.grid(row=i, column=3, padx=(6, 12))
-            self.rows[road] = (menu, entry, browse)
+            button = ctk.CTkButton(table, width=70)
+            button.grid(row=i, column=3, padx=(6, 12))
+            self.rows[road] = (menu, entry, button)
             self._set_row(road, choice["kind"], choice["value"])
 
         self.message = ctk.CTkLabel(self, text="", text_color=MUTED, wraplength=600)
         self.message.pack(anchor="w", padx=20, pady=(8, 0))
         buttons = ctk.CTkFrame(self, fg_color="transparent")
         buttons.pack(fill="x", padx=20, pady=(4, 16))
-        ctk.CTkButton(buttons, text="Save", width=110, command=self._save).pack(side="right")
+        self.save_button = ctk.CTkButton(buttons, text="Save", width=110, command=self._save)
+        self.save_button.pack(side="right")
         self._quiet_button(buttons, "All simulated", self._all_simulated)
         self.samples = sorted(glob.glob(os.path.join(samples_folder, "*.mp4")))[:len(choices)]
         if len(self.samples) == len(choices):
@@ -80,7 +82,7 @@ class CameraDialog(ctk.CTkToplevel):
         self.message.configure(text=HINTS[kind], text_color=MUTED)
 
     def _set_row(self, road, kind, value):
-        menu, entry, browse = self.rows[road]
+        menu, entry, button = self.rows[road]
         menu.set(kind)
         entry.configure(state="normal")
         entry.delete(0, "end")
@@ -88,7 +90,14 @@ class CameraDialog(ctk.CTkToplevel):
             entry.insert(0, value)
         if kind == settings.SIMULATED:
             entry.configure(state="disabled")
-        browse.configure(state="normal" if kind == settings.VIDEO else "disabled")
+        if kind == settings.SIMULATED:
+            button.grid_remove()
+            return
+        button.grid()
+        if kind == settings.VIDEO:
+            button.configure(text="Browse", command=lambda: self._browse(road))
+        else:
+            button.configure(text="Test", command=lambda: self._test(road))
 
     def _browse(self, road):
         path = filedialog.askopenfilename(
@@ -96,6 +105,39 @@ class CameraDialog(ctk.CTkToplevel):
             filetypes=[("Videos", "*.mp4 *.avi *.mov *.mkv"), ("All files", "*.*")])
         if path:
             self._set_row(road, settings.VIDEO, path)
+
+    def _test(self, road):
+        """Check a camera or phone in the background, so the window stays usable."""
+        try:
+            source = settings.to_source(self.choices()[road])
+        except ValueError as error:
+            self.message.configure(text=f"{road}: {error}", text_color=WARNING)
+            return
+        self.message.configure(text=f"{road}: checking...", text_color=MUTED)
+        self._allow_buttons(False)
+        answer = []
+
+        def check():
+            try:
+                answer.append((check_connection(source), GOOD))
+            except Exception as error:
+                answer.append((str(error), WARNING))
+
+        threading.Thread(target=check, daemon=True).start()
+        self.after(100, self._show_answer, road, answer)
+
+    def _show_answer(self, road, answer):
+        if not answer:
+            self.after(100, self._show_answer, road, answer)
+            return
+        text, colour = answer[0]
+        self.message.configure(text=f"{road}: {text}", text_color=colour)
+        self._allow_buttons(True)
+
+    def _allow_buttons(self, allowed):
+        """One test at a time, and no start while a test still holds the camera."""
+        for button in [self.save_button] + [row[2] for row in self.rows.values()]:
+            button.configure(state="normal" if allowed else "disabled")
 
     def _all_simulated(self):
         for road in self.rows:
