@@ -11,7 +11,7 @@ from .charts import INK, MUTED, SURFACE
 HINTS = {
     settings.SIMULATED: "",
     settings.CAMERA: "Camera 0 is usually the built-in webcam, 1 the next one.",
-    settings.PHONE: "Type the IP address that DroidCam shows on the phone, for example 192.168.1.3.",
+    settings.PHONE: "Type the IP address that DroidCam shows on the phone, like 192.168.1.3.",
     settings.VIDEO: "Press Browse to choose a video file.",
 }
 WARNING = "#FACC15"
