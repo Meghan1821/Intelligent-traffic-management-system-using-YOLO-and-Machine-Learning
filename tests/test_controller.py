@@ -116,3 +116,52 @@ def test_manual_hold_and_return_to_automatic():
 def test_manual_rejects_an_unknown_road():
     with pytest.raises(ValueError):
         SignalController(ROADS).set_manual("E")
+
+
+def test_emergency_interrupts_a_green_through_yellow():
+    controller = SignalController(ROADS)
+    seen = counts(20, 5, 5, 0)
+    run_until_green(controller, seen)
+    controller.request_emergency("D")
+    time, phases = 0.0, []
+    while controller.light("D") != "green":
+        controller.tick(0.5, seen)
+        phases.append(controller.phase)
+        time += 0.5
+    assert Phase.YELLOW in phases and Phase.ALL_RED in phases
+    assert time <= CONFIG.emergency_min_green + CONFIG.yellow + CONFIG.all_red + 0.5
+
+
+def test_emergency_keeps_its_green_until_cleared():
+    controller = SignalController(ROADS)
+    seen = counts(20, 5, 5, 0)
+    controller.request_emergency("D")
+    run_until_green(controller, seen)
+    for _ in range(60):
+        controller.tick(0.5, seen)
+    assert controller.light("D") == "green"
+    controller.clear_emergency("D")
+    assert run_until_green(controller, seen) == "A"
+
+
+def test_forgotten_emergency_ends_by_itself():
+    controller = SignalController(ROADS)
+    seen = counts(20, 5, 5, 0)
+    controller.request_emergency("D")
+    run_until_green(controller, seen)
+    assert run_until_green(controller, seen) == "A"
+    assert controller.emergencies == []
+
+
+def test_two_emergencies_are_served_in_order_and_before_a_manual_hold():
+    controller = SignalController(ROADS)
+    seen = counts(20, 5, 5, 5)
+    controller.set_manual("A")
+    run_until_green(controller, seen)
+    controller.request_emergency("C")
+    controller.request_emergency("B")
+    assert run_until_green(controller, seen) == "C"
+    controller.clear_emergency("C")
+    assert run_until_green(controller, seen) == "B"
+    controller.clear_emergency("B")
+    assert run_until_green(controller, seen) == "A"

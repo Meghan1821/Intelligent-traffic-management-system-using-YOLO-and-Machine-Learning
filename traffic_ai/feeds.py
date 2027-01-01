@@ -1,6 +1,6 @@
 """Where the counts and pictures come from: real video or a simulated junction.
 
-Both feeds offer the same four methods (start, stop, counts, picture), so the
+Both feeds offer the same methods, so the
 window does not need to know which one it is showing.
 """
 import threading
@@ -21,6 +21,7 @@ WIDTH, HEIGHT = 352, 198
 class VideoFeed:
     """Counts vehicles in live or recorded video."""
 
+    simulated = False
     STALE_AFTER = 5.0  # seconds without a detection before a road counts as failed
 
     def __init__(self, sources: Dict[str, object], detector_factory):
@@ -41,7 +42,6 @@ class VideoFeed:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5)
         for source in self.sources.values():
             source.stop()
 
@@ -81,6 +81,13 @@ class VideoFeed:
     def step(self, dt: float, light: LightFn) -> None:
         """Real traffic moves by itself."""
 
+    def add_ambulance(self, road: str) -> None:
+        """Nothing to add to real video. The operator has seen the ambulance."""
+
+    def ambulance_has_left(self, road: str) -> bool:
+        """The model cannot recognise ambulances, so this is never known."""
+        return False
+
     def counts(self) -> Counts:
         """Median of the last five counts, which hides one-frame mistakes."""
         with self._lock:
@@ -111,6 +118,7 @@ class VideoFeed:
 class SimulatedFeed:
     """Random traffic for a demo without cameras or an AI model."""
 
+    simulated = True
     status = "Simulated traffic (no camera or AI model in use)"
     COLOURS = [(80, 160, 240), (200, 120, 60), (90, 200, 120), (200, 200, 200)]
 
@@ -126,6 +134,12 @@ class SimulatedFeed:
     def step(self, dt: float, light: LightFn) -> None:
         self.junction.step(dt, light)
 
+    def add_ambulance(self, road: str) -> None:
+        self.junction.add_ambulance(road)
+
+    def ambulance_has_left(self, road: str) -> bool:
+        return not self.junction.ambulance_waiting(road)
+
     def counts(self) -> Counts:
         return dict(self.junction.counts())
 
@@ -140,5 +154,15 @@ class SimulatedFeed:
                 break
             y = 35 if i % 2 == 0 else 134
             colour = self.COLOURS[int(arrived * 10) % len(self.COLOURS)]
-            cv2.rectangle(image, (x, y), (x + 30, y + 30), colour, -1)
+            self._draw_vehicle(image, x, y, colour, self.junction.is_ambulance(road, arrived))
         return image
+
+    @staticmethod
+    def _draw_vehicle(image, x, y, colour, ambulance):
+        if ambulance:
+            colour = (255, 255, 255)
+        cv2.rectangle(image, (x, y), (x + 30, y + 26), colour, -1, cv2.LINE_AA)
+        cv2.rectangle(image, (x + 19, y + 4), (x + 24, y + 22), (70, 55, 45), -1)  # windscreen
+        if ambulance:
+            cv2.rectangle(image, (x + 3, y + 11), (x + 15, y + 15), (40, 40, 230), -1)
+            cv2.rectangle(image, (x + 7, y + 7), (x + 11, y + 19), (40, 40, 230), -1)

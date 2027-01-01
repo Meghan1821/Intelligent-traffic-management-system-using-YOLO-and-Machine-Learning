@@ -23,6 +23,7 @@ class Junction:
         self.waits: List[float] = []  # one entry per vehicle that has left
         self.arrived = 0
         self._next_departure: Dict[str, float] = {}
+        self._ambulances: Dict[str, List[float]] = {road: [] for road in self.rates}
 
     def _poisson(self, mean: float) -> int:
         limit, product, n = math.exp(-mean), self.rng.random(), 0
@@ -47,6 +48,19 @@ class Junction:
             if self.now >= due and queue:
                 self.waits.append(self.now - queue.popleft())
                 self._next_departure[road] = self.now + self.HEADWAY
+
+    def add_ambulance(self, road: str) -> None:
+        """An ambulance joins the end of the line."""
+        arrival = self.now + 1e-6 * (1 + len(self._ambulances[road]))  # unlike any other vehicle
+        self.queues[road].append(arrival)
+        self._ambulances[road].append(arrival)
+        self.arrived += 1
+
+    def is_ambulance(self, road: str, arrival: float) -> bool:
+        return arrival in self._ambulances[road]
+
+    def ambulance_waiting(self, road: str) -> bool:
+        return any(arrival in self.queues[road] for arrival in self._ambulances[road])
 
     def counts(self) -> Dict[str, int]:
         return {road: len(queue) for road, queue in self.queues.items()}

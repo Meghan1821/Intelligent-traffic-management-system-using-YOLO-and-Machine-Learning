@@ -2,3 +2,4 @@ numpy
 opencv-python
 pillow
 ultralytics>=8.3
+customtkinter

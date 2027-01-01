@@ -34,8 +34,8 @@ class VideoSource:
         self._thread.start()
 
     def stop(self) -> None:
+        """Ask the thread to end. It closes the camera itself, without delaying the window."""
         self._stop.set()
-        self._thread.join(timeout=3)
 
     def latest(self, max_age: float = 3.0) -> Optional[np.ndarray]:
         """Newest frame, or None when nothing new has arrived for max_age seconds."""

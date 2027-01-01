@@ -1,17 +1,18 @@
 # Intelligent Traffic Management System using YOLO
 
-A four-road traffic signal that counts waiting vehicles with YOLOv8 and sets the
+A four-road traffic signal that counts waiting vehicles with YOLO and sets the
 green time from what it sees. It started as a college team project.
 
 ![The control panel running on simulated traffic](docs/demo.png)
 
 ## What it does
 
-- Counts cars, motorcycles, buses and trucks on 2 to 4 roads, from webcams, phone cameras or recorded videos.
+- Counts cars, two-wheelers, auto-rickshaws, buses and goods vehicles on 2 to 4 roads, from webcams, phone cameras or recorded videos.
 - Gives the next green to the road with the most demand, and gives priority to any road that has waited 120 seconds.
 - Changes every signal through yellow and then all red.
 - Keeps working when a camera fails: it shows a warning and gives that road a normal share of green time.
-- Lets an operator hold any road on green.
+- Lets an operator hold any road on green or give an ambulance priority.
+- Shows live charts of vehicles and red time on each road.
 - Runs on simulated traffic when no camera is available.
 
 ## Run it
@@ -32,26 +33,28 @@ python traffic_simulation_GUI.py --sources north.mp4 east.mp4 south.mp4 west.mp4
 python traffic_simulation_GUI.py --sources 0 1 http://192.168.1.3:4747/video
 ```
 
-The YOLO weights (about 6 MB) are downloaded the first time. To use a file you
-already have, add `--weights path/to/yolov8n.pt`. Add `--log signals.csv` to record each signal change.
+The Indian traffic model (57 MB) is downloaded the first time. To use the smaller general
+model instead, add `--weights yolov8n.pt`. Add `--log signals.csv` to record each signal change.
 
 ## How it works
 
 ```
-cameras or videos  ->  YOLOv8  ->  count per road  ->  controller  ->  window, CSV, Firebase
+cameras or videos  ->   YOLO   ->  count per road  ->  controller  ->  window, CSV, Firebase
    (own threads)     (own thread)   (median of 5)     (main thread)
 ```
 
 | File | Job |
 |---|---|
 | `traffic_ai/controller.py` | Decides who is green and for how long. No camera or window code. |
-| `traffic_ai/detector.py` | Finds vehicles with YOLOv8 |
+| `traffic_ai/detector.py` | Finds vehicles with YOLO |
 | `traffic_ai/sources.py` | Reads each video on its own thread and reconnects after a failure |
 | `traffic_ai/feeds.py` | Supplies counts and pictures, from real video or from the simulation |
 | `traffic_ai/simulation.py` | Random arrivals and queues, for the demo and the benchmark |
 | `traffic_ai/logs.py` | Optional CSV and Firebase records |
+| `traffic_ai/stats.py`, `traffic_ai/charts.py` | Numbers and charts for the dashboard |
 | `traffic_simulation_GUI.py` | The window |
 | `benchmark.py` | Compares signal methods |
+| `evaluate_counting.py` | Measures counting accuracy on labelled pictures |
 
 **Green time** = 4 s + 2 s per vehicle, between 10 and 60 seconds. It ends early when
 the road is empty and is extended, up to the limit, while vehicles are still in line.
@@ -60,7 +63,36 @@ the road is empty and is extended, up to the limit, while vehicles are still in 
 A road that has waited 120 seconds goes first whatever its score. With four roads, this limits
 any red to 312 seconds in automatic mode, and the tests check that limit.
 
-## Results
+**Ambulance priority:** an operator presses Ambulance on a road. The current green ends after at least
+5 seconds, and that road turns green after yellow and all red. In the demo an ambulance joins the line and
+priority ends when it has passed. With real video, priority ends after 60 seconds of green or when the operator
+presses Back to automatic. The camera does not recognise ambulances.
+
+## Counting accuracy
+
+`python evaluate_counting.py` tests the models on 300 random pictures from Bengaluru traffic cameras, with
+3,339 labelled vehicles (11.1 per picture).
+
+| Model | Average count error per picture | Counts within 2 | Precision | Recall | Time per picture |
+|---|---|---|---|---|---|
+| YOLOv8n, trained on COCO | 3.9 | 49% | 60% | 45% | 31 ms |
+| **YOLOv11s, trained on Indian traffic (used here)** | **1.5** | **80%** | **86%** | **84%** | 54 ms |
+
+The general model finds 24% of two-wheelers and 47% of three-wheelers. The Indian model finds 83% and 88%.
+
+- Precision is the share of detections that are right. Recall is the share of labelled vehicles that are found.
+  A detection is right when it overlaps a labelled vehicle by at least 50% (IoU), whatever its type.
+- The confidence threshold of each model was chosen on 100 other pictures.
+- The labels draw two-wheelers together with the rider, which makes the overlap test harder for the general model.
+- The pictures are daytime only. They come from the validation set of the data the Indian model was trained on, probably
+  including the same cameras, so expect lower accuracy on a new camera.
+- Times are for a 4-core cloud server without a graphics card.
+
+The pictures and the Indian model are from [UVH-26](https://huggingface.co/datasets/iisc-aim/UVH-26) by the
+Indian Institute of Science (pictures CC BY 4.0, [model](https://huggingface.co/iisc-aim/UVH-26) Apache 2.0,
+[paper](https://arxiv.org/abs/2511.02563)). This project did not train the model.
+
+## Waiting time in simulation
 
 `python benchmark.py` simulates 20 random hours for each result. Each cell shows the
 **average / longest** wait per vehicle, in seconds.
@@ -80,10 +112,9 @@ These are simulation results, not road measurements. The simulation assumes one 
 
 ## Limits
 
-- Counting accuracy has not been measured on labelled traffic video.
-- The model was trained on the COCO dataset, which has no auto-rickshaw class, so these can be missed or mislabelled.
+- Counting accuracy was measured on single daytime pictures, not at night, in rain or on continuous video.
 - It counts every vehicle in the picture, so a camera should show only the lanes that are waiting.
-- It does not detect red-light jumping or speeding, give priority to ambulances, or handle pedestrian crossings.
+- It does not detect red-light jumping or speeding, recognise ambulances, or handle pedestrian crossings.
 - It is a demonstration and is not connected to real signals.
 
 `generate_dataset.py`, `train_model.py` and `traffic_light_model.pkl` are from the first version: a
